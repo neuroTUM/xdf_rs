@@ -5,16 +5,57 @@ use std::collections::HashMap;
 use xdf::{XDFFile, Stream as RustStream, Values as RustValues};
 use xmltree::Element;
 
-pyo3::import_exception!(fastxdf, XDFError);
+pyo3::create_exception!(fastxdf, XDFError, pyo3::exceptions::PyException);
+
+enum TimeSeries {
+    Int8(Py<PyArray2<i8>>),
+    Int16(Py<PyArray2<i16>>),
+    Int32(Py<PyArray2<i32>>),
+    Int64(Py<PyArray2<i64>>),
+    Float32(Py<PyArray2<f32>>),
+    Float64(Py<PyArray2<f64>>),
+    String(Py<PyList>),
+}
+
+impl TimeSeries {
+    fn clone_ref(&self, py: Python) -> Self {
+        match self {
+            TimeSeries::Int8(x) => TimeSeries::Int8(x.clone_ref(py)),
+            TimeSeries::Int16(x) => TimeSeries::Int16(x.clone_ref(py)),
+            TimeSeries::Int32(x) => TimeSeries::Int32(x.clone_ref(py)),
+            TimeSeries::Int64(x) => TimeSeries::Int64(x.clone_ref(py)),
+            TimeSeries::Float32(x) => TimeSeries::Float32(x.clone_ref(py)),
+            TimeSeries::Float64(x) => TimeSeries::Float64(x.clone_ref(py)),
+            TimeSeries::String(x) => TimeSeries::String(x.clone_ref(py)),
+        }
+    }
+}
+
+impl<'py> IntoPyObject<'py> for TimeSeries {
+    type Target = PyAny;
+    type Output = Bound<'py, Self::Target>;
+    type Error = std::convert::Infallible;
+
+    fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
+        match self {
+            TimeSeries::Int8(a) => Ok(a.into_any().into_bound(py)),
+            TimeSeries::Int16(a) => Ok(a.into_any().into_bound(py)),
+            TimeSeries::Int32(a) => Ok(a.into_any().into_bound(py)),
+            TimeSeries::Int64(a) => Ok(a.into_any().into_bound(py)),
+            TimeSeries::Float32(a) => Ok(a.into_any().into_bound(py)),
+            TimeSeries::Float64(a) => Ok(a.into_any().into_bound(py)),
+            TimeSeries::String(l) => Ok(l.into_any().into_bound(py)),
+        }
+    }
+}
 
 #[pyclass]
 struct Stream {
     #[pyo3(get)]
-    pub info: Py<PyAny>,
+    pub info: Py<PyDict>,
+    pub time_data: TimeSeries,
     #[pyo3(get)]
-    pub time_series: Py<PyAny>,
-    #[pyo3(get)]
-    pub time_stamps: Py<PyAny>,
+    pub time_stamps: Py<PyArray1<f64>>,
     #[pyo3(get)]
     pub name: Option<String>,
     #[pyo3(get)]
@@ -25,16 +66,24 @@ struct Stream {
     pub nominal_srate: Option<f64>,
 }
 
+#[pymethods]
+impl Stream {
+    #[getter]
+    fn time_series<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.time_data.clone_ref(py).into_pyobject(py).map_err(|e| match e {})
+    }
+}
+
 #[pyclass]
 struct Header {
     #[pyo3(get)]
-    pub info: Py<PyAny>,
+    pub info: Py<PyDict>,
     #[pyo3(get)]
     pub version: f32,
 }
 
 fn xml_to_dict<'py>(py: Python<'py>, element: &Element) -> PyResult<Bound<'py, PyDict>> {
-    let dict = PyDict::new(bound(py));
+    let dict = PyDict::new(py);
     
     // Attributes
     for (k, v) in &element.attributes {
@@ -48,17 +97,15 @@ fn xml_to_dict<'py>(py: Python<'py>, element: &Element) -> PyResult<Bound<'py, P
     }
     
     for (tag, children) in children_by_tag {
-        let py_children = PyList::empty(bound(py));
+        let py_children = PyList::empty(py);
         for child in children {
             let has_element_children = child.children.iter().any(|c| c.as_element().is_some());
             
             if !has_element_children {
                 let text = child.get_text().map(|t| t.to_string()).unwrap_or_default();
                 if child.attributes.is_empty() {
-                    // Simple text element
                     py_children.append(text)?;
                 } else {
-                    // Text element with attributes
                     let d = xml_to_dict(py, child)?;
                     if !text.is_empty() {
                         d.set_item("#text", text)?;
@@ -66,7 +113,6 @@ fn xml_to_dict<'py>(py: Python<'py>, element: &Element) -> PyResult<Bound<'py, P
                     py_children.append(d)?;
                 }
             } else {
-                // Nested element
                 py_children.append(xml_to_dict(py, child)?)?;
             }
         }
@@ -76,20 +122,18 @@ fn xml_to_dict<'py>(py: Python<'py>, element: &Element) -> PyResult<Bound<'py, P
     Ok(dict)
 }
 
-// Helper to get Bound from Python
-fn bound<'py>(py: Python<'py>) -> Python<'py> {
-    py
-}
-
 #[pyfunction]
-fn load_xdf(py: Python, path: &str) -> PyResult<(Py<PyList>, Py<Header>)> {
-    let bytes = std::fs::read(path).map_err(|e| {
-        PyErr::new::<pyo3::exceptions::PyIOError, _>(format!("Could not read file {}: {}", path, e))
-    })?;
-    
-    let xdf_file = XDFFile::from_bytes(&bytes).map_err(|e| {
-        PyErr::new::<XDFError, _>(format!("XDF Parse Error: {}", e))
-    })?;
+fn load_xdf(py: Python, path: String) -> PyResult<(Py<PyList>, Py<Header>)> {
+    // Release GIL during file read and parsing
+    let xdf_file = py.allow_threads(|| {
+        let bytes = std::fs::read(&path).map_err(|e| {
+            format!("Could not read file {}: {}", path, e)
+        })?;
+        
+        XDFFile::from_bytes(&bytes).map_err(|e| {
+            format!("XDF Parse Error: {}", e)
+        })
+    }).map_err(|e| PyErr::new::<XDFError, _>(e))?;
     
     let streams = PyList::empty(py);
     for rust_stream in xdf_file.streams {
@@ -98,7 +142,7 @@ fn load_xdf(py: Python, path: &str) -> PyResult<(Py<PyList>, Py<Header>)> {
     }
     
     let header = Header {
-        info: xml_to_dict(py, &xdf_file.header)?.into_any().unbind(),
+        info: xml_to_dict(py, &xdf_file.header)?.unbind(),
         version: xdf_file.version,
     };
     
@@ -118,8 +162,8 @@ fn convert_stream(py: Python, rust_stream: RustStream) -> PyResult<Stream> {
     
     let time_stamps = PyArray1::from_iter(py, rust_stream.samples.iter().map(|s| s.timestamp.unwrap_or(0.0)));
     
-    let time_series = if n_samples == 0 {
-        PyArray2::<f64>::zeros(py, [0, 0], false).into_any().unbind()
+    let time_data = if n_samples == 0 {
+        TimeSeries::Float64(PyArray2::<f64>::zeros(py, [0, 0], false).unbind())
     } else {
         match &rust_stream.samples[0].values {
             RustValues::Int8(_) => {
@@ -129,9 +173,10 @@ fn convert_stream(py: Python, rust_stream: RustStream) -> PyResult<Stream> {
                         data.extend_from_slice(&v);
                     }
                 }
-                PyArray::from_vec(py, data).reshape((n_samples, n_channels)).map_err(|e| {
-                     PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!("Reshape error: {:?}", e))
-                })?.into_any().unbind()
+                let arr = PyArray::from_vec(py, data).reshape((n_samples, n_channels)).map_err(|e| {
+                    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!("Reshape error: {:?}", e))
+                })?;
+                TimeSeries::Int8(arr.unbind())
             }
             RustValues::Int16(_) => {
                 let mut data = Vec::with_capacity(n_samples * n_channels);
@@ -140,9 +185,10 @@ fn convert_stream(py: Python, rust_stream: RustStream) -> PyResult<Stream> {
                         data.extend_from_slice(&v);
                     }
                 }
-                PyArray::from_vec(py, data).reshape((n_samples, n_channels)).map_err(|e| {
-                     PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!("Reshape error: {:?}", e))
-                })?.into_any().unbind()
+                let arr = PyArray::from_vec(py, data).reshape((n_samples, n_channels)).map_err(|e| {
+                    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!("Reshape error: {:?}", e))
+                })?;
+                TimeSeries::Int16(arr.unbind())
             }
             RustValues::Int32(_) => {
                 let mut data = Vec::with_capacity(n_samples * n_channels);
@@ -151,9 +197,10 @@ fn convert_stream(py: Python, rust_stream: RustStream) -> PyResult<Stream> {
                         data.extend_from_slice(&v);
                     }
                 }
-                PyArray::from_vec(py, data).reshape((n_samples, n_channels)).map_err(|e| {
-                     PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!("Reshape error: {:?}", e))
-                })?.into_any().unbind()
+                let arr = PyArray::from_vec(py, data).reshape((n_samples, n_channels)).map_err(|e| {
+                    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!("Reshape error: {:?}", e))
+                })?;
+                TimeSeries::Int32(arr.unbind())
             }
             RustValues::Int64(_) => {
                 let mut data = Vec::with_capacity(n_samples * n_channels);
@@ -162,9 +209,10 @@ fn convert_stream(py: Python, rust_stream: RustStream) -> PyResult<Stream> {
                         data.extend_from_slice(&v);
                     }
                 }
-                PyArray::from_vec(py, data).reshape((n_samples, n_channels)).map_err(|e| {
-                     PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!("Reshape error: {:?}", e))
-                })?.into_any().unbind()
+                let arr = PyArray::from_vec(py, data).reshape((n_samples, n_channels)).map_err(|e| {
+                    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!("Reshape error: {:?}", e))
+                })?;
+                TimeSeries::Int64(arr.unbind())
             }
             RustValues::Float32(_) => {
                 let mut data = Vec::with_capacity(n_samples * n_channels);
@@ -173,9 +221,10 @@ fn convert_stream(py: Python, rust_stream: RustStream) -> PyResult<Stream> {
                         data.extend_from_slice(&v);
                     }
                 }
-                PyArray::from_vec(py, data).reshape((n_samples, n_channels)).map_err(|e| {
-                     PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!("Reshape error: {:?}", e))
-                })?.into_any().unbind()
+                let arr = PyArray::from_vec(py, data).reshape((n_samples, n_channels)).map_err(|e| {
+                    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!("Reshape error: {:?}", e))
+                })?;
+                TimeSeries::Float32(arr.unbind())
             }
             RustValues::Float64(_) => {
                 let mut data = Vec::with_capacity(n_samples * n_channels);
@@ -184,9 +233,10 @@ fn convert_stream(py: Python, rust_stream: RustStream) -> PyResult<Stream> {
                         data.extend_from_slice(&v);
                     }
                 }
-                PyArray::from_vec(py, data).reshape((n_samples, n_channels)).map_err(|e| {
-                     PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!("Reshape error: {:?}", e))
-                })?.into_any().unbind()
+                let arr = PyArray::from_vec(py, data).reshape((n_samples, n_channels)).map_err(|e| {
+                    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!("Reshape error: {:?}", e))
+                })?;
+                TimeSeries::Float64(arr.unbind())
             }
             RustValues::String(_) => {
                 let list = PyList::empty(py);
@@ -195,15 +245,15 @@ fn convert_stream(py: Python, rust_stream: RustStream) -> PyResult<Stream> {
                         list.append(v)?;
                     }
                 }
-                list.into_any().unbind()
+                TimeSeries::String(list.unbind())
             }
         }
     };
     
     Ok(Stream {
-        info: info.into_any().unbind(),
-        time_series,
-        time_stamps: time_stamps.into_any().unbind(),
+        info: info.unbind(),
+        time_data,
+        time_stamps: time_stamps.unbind(),
         name,
         r#type: stream_type,
         channel_count,
@@ -213,7 +263,7 @@ fn convert_stream(py: Python, rust_stream: RustStream) -> PyResult<Stream> {
 
 #[pymodule]
 fn _fastxdf(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add("XDFError", m.py().get_type::<pyo3::exceptions::PyException>())?;
+    m.add("XDFError", m.py().get_type::<XDFError>())?;
     m.add_function(wrap_pyfunction!(load_xdf, m)?)?;
     m.add_class::<Stream>()?;
     m.add_class::<Header>()?;
