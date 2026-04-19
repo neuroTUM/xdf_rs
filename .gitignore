@@ -9,3 +9,8 @@ dhat.out.*
 /mutants.out*
 /lcov.info
 Cargo.lock
+/fastxdf/target
+/fastxdf/python/fastxdf/*.so
+**/__pycache__
+*.pyc
+**/.venv

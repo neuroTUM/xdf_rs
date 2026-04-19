@@ -1,0 +1,14 @@
+[package]
+name = "fastxdf"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "fastxdf"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.28.3", features = ["extension-module"] }
+numpy = "0.28.0"
+xdf = { path = ".." }
+xmltree = "0.10.3"
